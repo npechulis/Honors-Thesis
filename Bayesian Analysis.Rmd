@@ -1,0 +1,395 @@
+---
+title: "Bayesian Analysis"
+output: html_document
+---
+
+# DATA CLEANING
+```{r}
+library(tidyverse)
+library(dplyr)
+library(stringr)
+library(reshape2)
+library(rjags)
+library(R2jags)
+library(mcmcplots)
+library(dclone)
+library(data.table)
+library(jsonlite)
+
+
+load("boastLogs.RData")
+data <- boastLogs %>%
+  filter(Activity %in% c("Inference_for_Means", "Matching_Distributions", "Bias_and_Reliability", "Correlation_Guessing"))
+data <- data %>%
+  filter(
+    # Keep Correlation_Guessing since 2021
+    (Activity == "Correlation_Guessing" & year(timestamp) >= 2021) |
+    # Keep all other activities only in 2025 or 2026
+    (Activity != "Correlation_Guessing" & year(timestamp) %in% c(2025, 2026))
+  )
+
+
+# create activity and feedback style fields
+data$activity_style <- NA
+data$activity_style[data$Activity %in% c("Matching_Distributions")] <- "Minigame"
+data$activity_style[data$Activity %in% c("Correlation_Guessing", 
+  "Bias_and_Reliability")] <- "Interactive Challenge"
+data$activity_style[data$Activity %in% c("Inference_for_Means")] <- "Quiz"
+
+activity <- as.character(data$Activity)
+data$feedback_style <- NA
+data$feedback_style[data$Activity %in% c("Matching_Distributions")] <- "Optional Hint"
+data$feedback_style[data$Activity %in% c("Correlation_Guessing", "Inference_for_Means", "Bias_and_Reliability")] <- "Right/Wrong"
+
+
+
+# Filter and prepare data 
+# bias and reliability relies on "scored" interaction, all other rely on "answered"
+data_ans <- data %>%
+  filter(
+    (Activity == "Bias_and_Reliability" & Action == "scored") |
+      (Activity != "Bias_and_Reliability" & Action == "answered")
+  ) %>%
+  mutate(Correctness = as.integer(as.logical(`Correct Response`)))
+
+
+
+# data prep for Matching Distributions/Inference For Means/Correlation Guessing 
+
+md_im_cg_data <- data_ans %>%
+  filter(Activity %in% c("Matching_Distributions", "Inference_for_Means", "Correlation_Guessing")
+         ) %>%
+  group_by(Actor, Activity, activity_style, feedback_style) %>%
+  summarize(
+    correctCount = sum(Correctness, na.rm = TRUE),
+    Attempts = n(),
+    TotalProblemsAvailable = case_when(
+      Activity == "Matching_Distributions" ~ 90,
+      Activity == "Inference_for_Means" ~ 4,
+      Activity == "Correlation_Guessing" ~ 10000 #Inf
+    )[1],
+    # UniqueProblemsSeen = case_when(
+    #   Activity == "Correlation_Guessing" ~ Attempts,
+    #   Activity == "Inference_for_Means" ~ 4,
+    # )[1],
+    .groups = "drop"
+  ) %>%
+  rename(
+    App = Activity,
+    ChallengeType = activity_style,
+    FeedbackStyle = feedback_style
+  )
+
+
+
+# data prep for Bias & Reliability 
+dart_data <- data_ans %>%
+  filter(Activity == "Bias_and_Reliability") %>%
+  mutate(
+    Response_fixed = gsub('""', '"', Response),
+    bias = sapply(Response_fixed, function(x) fromJSON(x)$bias),
+    reliability = sapply(Response_fixed, function(x) fromJSON(x)$reliability)
+  ) %>%
+  group_by(Actor, Activity,  activity_style, feedback_style) %>%
+  summarize(
+    Attempts = n(),
+    TotalProblemsAvailable = 4,
+    correctCount = sum(Correctness, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  rename(ChallengeType = activity_style,
+         App = Activity,
+         FeedbackStyle = feedback_style)
+
+observables_table <- bind_rows(
+  md_im_cg_data,
+  dart_data
+)
+
+# get # clicks
+#print(unique(data$Action))
+
+click_summary <- data %>%
+  filter(Action %in% c("interacted", "answered", "scored", "experienced")) %>%
+  group_by(Actor) %>%
+  summarize(TotalClicks = n())
+
+observables_table <- observables_table %>%
+  mutate(Actor = as.character(Actor))
+
+observables_table <- observables_table %>%
+  left_join(click_summary, by = "Actor")
+
+
+# get time spent
+options(scipen = 999)
+time_spent <- data %>%
+  group_by(Actor) %>%
+  summarize(`timeSpent (mins)` = round(
+    as.numeric(max(timestamp) - min(timestamp), units = "mins"), 2)
+    )
+
+observables_table <- observables_table %>%
+  left_join(time_spent, by = "Actor")
+
+
+# get # unique problems seen for m/d, i/m, and c/g
+observables_table <- observables_table %>%
+  left_join(
+    data_ans %>%
+      filter(Activity != "Bias_and_Reliability") %>%
+      group_by(Actor) %>%
+      summarize(UniqueProblemsSeen = n_distinct(Description),
+                .groups = "drop"),
+    by = "Actor"
+  ) %>%
+  mutate(
+    UniqueProblemsSeen = case_when(
+      App == "Inference_for_Means" ~ 4,
+      App == "Correlation_Guessing" ~ Attempts,
+      TRUE ~ UniqueProblemsSeen
+    )
+  )
+
+observables_table <- observables_table %>% select(-Actor)
+
+```
+
+
+# model testing
+# ```{r}
+# click_summary <- data %>%
+#   filter(Action %in% c("interacted", "answered", "scored", "experienced")) %>%
+#   group_by(Actor, Activity) %>%
+#   summarize(TotalClicks = n(),
+#                 .groups = "drop")
+# 
+# 
+# ggplot(click_summary, aes(x = TotalClicks)) +
+#   geom_histogram(bins = 30, fill = "steelblue") +
+#   facet_wrap(~Activity) +
+#   theme_minimal() 
+
+```
+```
+
+
+
+# MCMC MODEL
+```{r}
+# regular observables
+App <- observables_table$App
+ChallengeType <- as.numeric(factor(observables_table$ChallengeType))
+FeedbackStyle <- as.numeric(factor(observables_table$FeedbackStyle))
+CorrectCount <- observables_table$correctCount
+TotalAttempts <- observables_table$Attempts
+TotalProblemsAvailable <- observables_table$TotalProblemsAvailable
+UniqueProblemsSeen <- observables_table$UniqueProblemsSeen
+TotalClicks <- observables_table$TotalClicks
+TimeSpent <- observables_table$`timeSpent (mins)
+log_TimeSpent <- log(TimeSpent)`
+
+# derived observables
+N <- nrow(observables_table)
+Coverage <- numeric(N)
+AbsoluteCorrectness <- numeric(N)
+RelativeCorrectness <- numeric(N)
+AttemptsPerProblem <- numeric(N)
+
+
+model <- as.character("
+model{
+
+########################################
+# Conditional probability of the observables
+# Given engagement state induced by app design,
+# what behaviors/performance outcomes do we observe
+#####################################
+
+###### Correctness Calculations
+# #attempts, correct answers, # problems
+for(i in 1:N){
+  TotalAttempts[i] ~ dnegbin(p_TotalAttempts[theta1[i]], r_TotalAttempts[theta1[i]])
+}
+
+for (i in 1:N){
+  CorrectCount[i] ~ dbin(p_Correct[theta1[i]],
+  TotalAttempts[i])
+}
+
+for(i in 1:N){
+  TotalProblemsAvailable[i] ~ dpois(lambda_TotalProblems[theta1[i]])
+}
+
+for(i in 1:N){
+  UniqueProblemsSeen[i] ~ dbin(p_Unique[theta1[i]], TotalProblemsAvailable[i])
+}
+
+for(i in 1:N){
+  Coverage[i] <- UniqueProblemsSeen[i] / TotalProblemsAvailable[i]
+  AbsoluteCorrectness[i] <- CorrectCount[i] / TotalProblemsAvailable[i]
+  RelativeCorrectness[i] <- CorrectCount[i] / UniqueProblemsSeen[i]
+  AttemptsPerProblem[i] <- TotalAttempts[i] / UniqueProblemsSeen[i]
+}
+
+###########
+
+########### rest of the observables
+
+# TotalClicks (discrete count) — model as Negative Binomial
+for(i in 1:N){
+  TotalClicks[i] ~ dnegbin(p_Clicks[theta1[i]], r_Clicks[theta1[i]])
+}
+
+# time spent
+# x ~ LogNormal(params) is equivalent to log(X) ~ Normal(params)
+for(i in 1:N){ 
+  log_TimeSpent[i] ~ dnorm(mu_Time[theta1[i]], tau_Time[theta1[i]])
+}
+
+##############
+
+
+
+###############################################################
+# Prior distribution for the latent variables
+###############################################################
+
+
+# theta1: latent engagement/performance class induced by app design
+# 1 = High engagement, high accuracy
+# 2 = Moderate engagement, moderate accuracy
+# 3 = Low engagement, low accuracy
+
+for(i in 1:N){
+  theta1[i] ~ dcat(p[i,])  # Discrete latent class
+}
+
+
+###############################################################
+# Prior distribution for the parameters
+# that govern the distribution of the latent variables
+# (ie latent prior section)
+###############################################################
+
+
+# Priors for baseline probabilities
+# for(i in 2:3){
+#   beta0[i] ~ dnorm(0, 0.01)  # intercept
+#   for(j in 1:3){              # game type (3 categories)
+#     betaGame[i,j] ~ dnorm(0,0.01)
+#   }
+#   for(k in 1:2){              # feedback type (2 categories)
+#     betaFeedback[i,k] ~ dnorm(0,0.01)
+#   }
+# }
+
+# Calculate probabilities for each person
+for(i in 1:N){
+  p[i,1] <- 1 / (1 + exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) +
+                     exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]))
+  
+  p[i,2] <- exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) /
+             (1 + exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) +
+                  exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]))
+  
+  p[i,3] <- exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]) /
+             (1 + exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) +
+                  exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]))
+}
+
+# NEED TO MAKE SURE THIS RIGHT
+
+
+
+###############################################################
+# Prior distribution for the measurement model parameters
+###############################################################
+
+# parameters for latent class
+for(i in 2:3){
+  beta0[i] ~ dnorm(0, 0.01)
+  for(j in 1:3){ betaGame[i,j] ~ dnorm(0,0.01) }
+  for(k in 1:2){ betaFeedback[i,k] ~ dnorm(0,0.01) }
+}
+
+# # of attempts
+for (i in 1:3) {
+  p_TotalAttempts[i] ~ dbeta(1,1)
+  r_TotalAttempts[i] ~ dgamma(1,1)
+}
+
+# # correct
+for (i in 1:3) {
+  p_Correct[i] ~ dbeta(1,1)
+}
+
+# total problems
+for (i in 1:3) {
+  lambda_TotalProblems[i] ~ dgamma(1,1)
+}
+
+# unique problems
+for (i in 1:3) {
+  p_Unique[i] ~ dbeta(1,1)
+}
+
+
+# total clicks (negative binomial)
+for (i in 1:3) {
+  p_Clicks[i] ~ dbeta(1,1)
+  r_Clicks[i] ~ dgamma(1,1)
+}
+
+# time spent (log normal)
+for (i in 1:3) {
+  mu_Time[i] ~ dnorm(0, 0.01)
+  tau_Time[i] ~ dgamma(1,1)
+}
+
+
+}")
+
+# Save as a .jags file
+writeLines(model,"newModel.jags")
+```
+
+
+
+# FINAL PLOTTING
+```{r}
+N <- nrow(observables_table)
+n.cores <- 2
+params <- c("beta0","betaGame", "betaFeedback", "p_TotalAttempts", "r_TotalAttempts", "p_Correct", "lambda_TotalProblems", "p_Unique","p_Clicks", "r_Clicks", "mu_Time", "tau_Time")
+
+da <- list("App"=App, "ChallengeType"=ChallengeType,"FeedbackStyle" = FeedbackStyle, "TotalAttempts" = TotalAttempts, "CorrectCount" = CorrectCount, "TimeSpent" = TimeSpent, "TotalProblemsAvailable" = TotalProblemsAvailable, "UniqueProblemsSeen" = UniqueProblemsSeen, "TotalClicks" = TotalClicks,
+           "N"=N)
+
+
+timings <- vector('numeric', 5)
+
+timer <- proc.time()
+cl <- makePSOCKcluster(n.cores)
+tmp <- clusterEvalQ(cl, library(dclone))
+
+m1 <- jags.parfit(cl = cl, data = da, params = params, model = "newModel.jags",
+                  n.chains = 2,
+                  n.adapt =200,
+                  n.update = 200,
+                  n.iter = 1000,
+                  thin = 2)
+stopCluster(cl)
+time.taken <- proc.time() - timer
+timings[1] <- time.taken[3]
+
+par(mar=c(c(1,1,1),1))
+
+library(coda)
+
+gelman.diag(m1, multivariate = FALSE)
+gelman.plot(m1)
+
+```
+
+
+
