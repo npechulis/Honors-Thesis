@@ -7,7 +7,6 @@ model{
 # what behaviors/performance outcomes do we observe
 #####################################
 
-###### Correctness Calculations
 # #attempts, correct answers, # problems
 for(i in 1:N){
   TotalAttempts[i] ~ dnegbin(p_TotalAttempts[theta1[i]], r_TotalAttempts[theta1[i]])
@@ -26,16 +25,6 @@ for(i in 1:N){
   UniqueProblemsSeen[i] ~ dbin(p_Unique[theta1[i]], TotalProblemsAvailable[i])
 }
 
-for(i in 1:N){
-  Coverage[i] <- UniqueProblemsSeen[i] / TotalProblemsAvailable[i]
-  AbsoluteCorrectness[i] <- CorrectCount[i] / TotalProblemsAvailable[i]
-  RelativeCorrectness[i] <- CorrectCount[i] / UniqueProblemsSeen[i]
-  AttemptsPerProblem[i] <- TotalAttempts[i] / UniqueProblemsSeen[i]
-}
-
-###########
-
-########### rest of the observables
 
 # TotalClicks (discrete count) — model as Negative Binomial
 for(i in 1:N){
@@ -67,23 +56,14 @@ for(i in 1:N){
 }
 
 
+
+
+
 ###############################################################
 # Prior distribution for the parameters
 # that govern the distribution of the latent variables
 # (ie latent prior section)
 ###############################################################
-
-
-# Priors for baseline probabilities
-# for(i in 2:3){
-#   beta0[i] ~ dnorm(0, 0.01)  # intercept
-#   for(j in 1:3){              # game type (3 categories)
-#     betaGame[i,j] ~ dnorm(0,0.01)
-#   }
-#   for(k in 1:2){              # feedback type (2 categories)
-#     betaFeedback[i,k] ~ dnorm(0,0.01)
-#   }
-# }
 
 # Calculate probabilities for each person
 for(i in 1:N){
@@ -93,13 +73,14 @@ for(i in 1:N){
   p[i,2] <- exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) /
              (1 + exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) +
                   exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]))
-  
-  # p[i,3] <- exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]) /
-  #            (1 + exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) +
-  #                 exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]))
+
+  p[i,3] <- exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]) /
+             (1 + exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) +
+                  exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]))
 }
 
 # NEED TO MAKE SURE THIS RIGHT
+
 
 
 
@@ -108,55 +89,49 @@ for(i in 1:N){
 ###############################################################
 
 # parameters for latent class
-# for(i in 2:3){
-#   beta0[i] ~ dnorm(0, 0.01)
-#   for(j in 1:3){ betaGame[i,j] ~ dnorm(0,0.01) }
-#   for(k in 1:2){ betaFeedback[i,k] ~ dnorm(0,0.01) }
-# }
-beta0[2] ~ dnorm(0, 0.01)
-for(j in 1:3){ 
-  betaGame[2,j] ~ dnorm(0,0.01) 
-}
-for(k in 1:2){ 
-  betaFeedback[2,k] ~ dnorm(0,0.01) 
+for(i in 2:3){
+  beta0[i] ~ dnorm(0, 1)
+  for(j in 1:3){ betaGame[i,j] ~ dnorm(0,1) }
+  for(k in 1:2){ betaFeedback[i,k] ~ dnorm(0,1) }
 }
 
 # # of attempts
-for (i in 1:2) {
+for (i in 1:3) {
   p_TotalAttempts[i] ~ dbeta(1,1)
   r_TotalAttempts[i] ~ dgamma(1,1)
 }
 
-# # correct
-for (i in 1:2) {
-  p_Correct[i] ~ dbeta(1,1)
-}
+# # correct problems (had to add ordering effect to prevent latent class mixup)
+
+p_Correct[1] ~ dbeta(1,1)
+
+delta_c2 ~ dbeta(1,1)
+delta_c3 ~ dbeta(1,1)
+
+p_Correct[2] <- p_Correct[1] + delta_c2*(1 - p_Correct[1])
+p_Correct[3] <- p_Correct[2] + delta_c3*(1 - p_Correct[2])
+
 
 # total problems
-for (i in 1:2) {
-  lambda_TotalProblems[i] ~ dgamma(1,1)
+for (i in 1:3) {
+  lambda_TotalProblems[i] ~ dgamma(10,1)
 }
 
+
 # unique problems
-for (i in 1:2) {
+for (i in 1:3) {
   p_Unique[i] ~ dbeta(1,1)
 }
 
 
 # total clicks (negative binomial)
-for (i in 1:2) {
+for (i in 1:3) {
   p_Clicks[i] ~ dbeta(1,1)
   r_Clicks[i] ~ dgamma(1,1)
 }
 
-# time spent (log normal)
-
-# for (i in 1:2) {
-#   mu_Time[i] ~ dnorm(0, 0.01)
-#   tau_Time[i] ~ dgamma(1,1)
-# }
-
-mu_Time[1] ~ dnorm(0, 0.01)
+# time spent (log normal) (also manually ordered this one)
+mu_Time[1] ~ dnorm(0, 1)
 
 delta2 ~ dgamma(1, 1)
 delta3 ~ dgamma(1, 1)
@@ -164,7 +139,7 @@ delta3 ~ dgamma(1, 1)
 mu_Time[2] <- mu_Time[1] + delta2
 mu_Time[3] <- mu_Time[2] + delta3
 
-for (i in 1:2) {
+for (i in 1:3) {
   tau_Time[i] ~ dgamma(1,1)
 }
 

@@ -11,11 +11,10 @@ library(stringr)
 library(reshape2)
 library(rjags)
 library(R2jags)
-library(mcmcplots)
 library(dclone)
 library(data.table)
 library(jsonlite)
-
+library(coda)
 
 load("boastLogs.RData")
 data <- boastLogs %>%
@@ -66,12 +65,8 @@ md_im_cg_data <- data_ans %>%
     TotalProblemsAvailable = case_when(
       Activity == "Matching_Distributions" ~ 90,
       Activity == "Inference_for_Means" ~ 4,
-      Activity == "Correlation_Guessing" ~ 10000 #Inf
+      Activity == "Correlation_Guessing" ~ 50 #Inf
     )[1],
-    # UniqueProblemsSeen = case_when(
-    #   Activity == "Correlation_Guessing" ~ Attempts,
-    #   Activity == "Inference_for_Means" ~ 4,
-    # )[1],
     .groups = "drop"
   ) %>%
   rename(
@@ -83,6 +78,7 @@ md_im_cg_data <- data_ans %>%
 
 
 # data prep for Bias & Reliability 
+# need to clean after removing avg bias and reliability metrics
 dart_data <- data_ans %>%
   filter(Activity == "Bias_and_Reliability") %>%
   mutate(
@@ -156,22 +152,36 @@ observables_table <- observables_table %>% select(-Actor)
 ```
 
 
-# model testing
-# ```{r}
-# click_summary <- data %>%
-#   filter(Action %in% c("interacted", "answered", "scored", "experienced")) %>%
-#   group_by(Actor, Activity) %>%
-#   summarize(TotalClicks = n(),
-#                 .groups = "drop")
-# 
-# 
-# ggplot(click_summary, aes(x = TotalClicks)) +
-#   geom_histogram(bins = 30, fill = "steelblue") +
-#   facet_wrap(~Activity) +
-#   theme_minimal() 
 
+```{r}
+# plotting observable variables
+x_min <- 0
+x_max <- 50
+
+ggplot(plot_data, aes(x = `timeSpent (mins)`)) +
+  geom_histogram(
+    bins = 30,
+    fill = "black",
+    alpha = 1
+  ) +
+  stat_function(
+    fun = function(x) {
+      dlnorm(x, meanlog = meanlog, sdlog = sdlog) *
+        nrow(plot_data) * diff(range(plot_data$`timeSpent (mins)`)) / 30
+    },
+    color = "red",
+    linewidth = 0.6,
+    xlim = c(x_min, x_max)  
+  ) +
+  labs(
+    x = "Time Spent (minutes)",
+    y = "Count of Users",
+    title = "Distribution of Time Spent"
+  ) +
+  coord_cartesian(xlim = c(x_min, x_max)) + 
+  theme_minimal()
 ```
-```
+
 
 
 
@@ -186,15 +196,10 @@ TotalAttempts <- observables_table$Attempts
 TotalProblemsAvailable <- observables_table$TotalProblemsAvailable
 UniqueProblemsSeen <- observables_table$UniqueProblemsSeen
 TotalClicks <- observables_table$TotalClicks
-TimeSpent <- observables_table$`timeSpent (mins)
-log_TimeSpent <- log(TimeSpent)`
+TimeSpent <- observables_table$`timeSpent (mins)`
+log_TimeSpent <- log(TimeSpent)
 
-# derived observables
-N <- nrow(observables_table)
-Coverage <- numeric(N)
-AbsoluteCorrectness <- numeric(N)
-RelativeCorrectness <- numeric(N)
-AttemptsPerProblem <- numeric(N)
+
 
 
 model <- as.character("
@@ -206,7 +211,6 @@ model{
 # what behaviors/performance outcomes do we observe
 #####################################
 
-###### Correctness Calculations
 # #attempts, correct answers, # problems
 for(i in 1:N){
   TotalAttempts[i] ~ dnegbin(p_TotalAttempts[theta1[i]], r_TotalAttempts[theta1[i]])
@@ -225,16 +229,6 @@ for(i in 1:N){
   UniqueProblemsSeen[i] ~ dbin(p_Unique[theta1[i]], TotalProblemsAvailable[i])
 }
 
-for(i in 1:N){
-  Coverage[i] <- UniqueProblemsSeen[i] / TotalProblemsAvailable[i]
-  AbsoluteCorrectness[i] <- CorrectCount[i] / TotalProblemsAvailable[i]
-  RelativeCorrectness[i] <- CorrectCount[i] / UniqueProblemsSeen[i]
-  AttemptsPerProblem[i] <- TotalAttempts[i] / UniqueProblemsSeen[i]
-}
-
-###########
-
-########### rest of the observables
 
 # TotalClicks (discrete count) — model as Negative Binomial
 for(i in 1:N){
@@ -266,23 +260,14 @@ for(i in 1:N){
 }
 
 
+
+
+
 ###############################################################
 # Prior distribution for the parameters
 # that govern the distribution of the latent variables
 # (ie latent prior section)
 ###############################################################
-
-
-# Priors for baseline probabilities
-# for(i in 2:3){
-#   beta0[i] ~ dnorm(0, 0.01)  # intercept
-#   for(j in 1:3){              # game type (3 categories)
-#     betaGame[i,j] ~ dnorm(0,0.01)
-#   }
-#   for(k in 1:2){              # feedback type (2 categories)
-#     betaFeedback[i,k] ~ dnorm(0,0.01)
-#   }
-# }
 
 # Calculate probabilities for each person
 for(i in 1:N){
@@ -292,7 +277,7 @@ for(i in 1:N){
   p[i,2] <- exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) /
              (1 + exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) +
                   exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]))
-  
+
   p[i,3] <- exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]) /
              (1 + exp(beta0[2] + betaGame[2, ChallengeType[i]] + betaFeedback[2, FeedbackStyle[i]]) +
                   exp(beta0[3] + betaGame[3, ChallengeType[i]] + betaFeedback[3, FeedbackStyle[i]]))
@@ -302,15 +287,16 @@ for(i in 1:N){
 
 
 
+
 ###############################################################
 # Prior distribution for the measurement model parameters
 ###############################################################
 
 # parameters for latent class
 for(i in 2:3){
-  beta0[i] ~ dnorm(0, 0.01)
-  for(j in 1:3){ betaGame[i,j] ~ dnorm(0,0.01) }
-  for(k in 1:2){ betaFeedback[i,k] ~ dnorm(0,0.01) }
+  beta0[i] ~ dnorm(0, 1)
+  for(j in 1:3){ betaGame[i,j] ~ dnorm(0,1) }
+  for(k in 1:2){ betaFeedback[i,k] ~ dnorm(0,1) }
 }
 
 # # of attempts
@@ -319,15 +305,22 @@ for (i in 1:3) {
   r_TotalAttempts[i] ~ dgamma(1,1)
 }
 
-# # correct
-for (i in 1:3) {
-  p_Correct[i] ~ dbeta(1,1)
-}
+# # correct problems (had to add ordering effect to prevent latent class mixup)
+
+p_Correct[1] ~ dbeta(1,1)
+
+delta_c2 ~ dbeta(1,1)
+delta_c3 ~ dbeta(1,1)
+
+p_Correct[2] <- p_Correct[1] + delta_c2*(1 - p_Correct[1])
+p_Correct[3] <- p_Correct[2] + delta_c3*(1 - p_Correct[2])
+
 
 # total problems
 for (i in 1:3) {
-  lambda_TotalProblems[i] ~ dgamma(1,1)
+  lambda_TotalProblems[i] ~ dgamma(10,1)
 }
+
 
 # unique problems
 for (i in 1:3) {
@@ -341,9 +334,16 @@ for (i in 1:3) {
   r_Clicks[i] ~ dgamma(1,1)
 }
 
-# time spent (log normal)
+# time spent (log normal) (also manually ordered this one)
+mu_Time[1] ~ dnorm(0, 1)
+
+delta2 ~ dgamma(1, 1)
+delta3 ~ dgamma(1, 1)
+
+mu_Time[2] <- mu_Time[1] + delta2
+mu_Time[3] <- mu_Time[2] + delta3
+
 for (i in 1:3) {
-  mu_Time[i] ~ dnorm(0, 0.01)
   tau_Time[i] ~ dgamma(1,1)
 }
 
@@ -374,22 +374,103 @@ tmp <- clusterEvalQ(cl, library(dclone))
 
 m1 <- jags.parfit(cl = cl, data = da, params = params, model = "newModel.jags",
                   n.chains = 2,
-                  n.adapt =200,
-                  n.update = 200,
-                  n.iter = 1000,
-                  thin = 2)
+                  n.adapt =1000,
+                  n.update = 1000,
+                  n.iter = 200000,
+                  thin = 10)
 stopCluster(cl)
 time.taken <- proc.time() - timer
 timings[1] <- time.taken[3]
 
 par(mar=c(c(1,1,1),1))
 
-library(coda)
-
 gelman.diag(m1, multivariate = FALSE)
-gelman.plot(m1)
+
+saveRDS(m1, "m1.rds")
+m1 <- readRDS("m1.rds")
 
 ```
+
+
+```{r}
+windows()
+gelman.plot(m1)
+```
+
+```{r}
+traceplot(m1)
+```
+
+
+```{r}
+
+posterior <- as.matrix(m1)
+
+game_lookup <- c("Minigame", "Interactive Challenge", "Quiz")
+feedback_lookup <- c("Right/Wrong", "Optional Hint")
+
+params <- colnames(posterior)
+params <- params[grep("betaGame|betaFeedback", params)]
+
+# helper function for indices
+get_indices <- function(param_name) {
+  nums <- gsub(".*\\[(.*)\\]", "\\1", param_name)
+  nums <- strsplit(nums, ",")[[1]]
+  as.numeric(nums)
+}
+
+# create lookup table of posteriors
+results_list <- list()
+
+for (p in params) {
+  
+  idx <- get_indices(p)
+  class_num <- idx[1]
+  element_idx <- idx[2]
+  
+  if (grepl("betaGame", p)) {
+    type <- "Game"
+    element_name <- game_lookup[element_idx]
+  } else {
+    type <- "Feedback"
+    element_name <- feedback_lookup[element_idx]
+  }
+  
+  values <- posterior[, p]
+  
+  mean_effect <- mean(values)
+  prob_positive <- mean(values > 0)
+  ci <- quantile(values, c(0.025, 0.975))
+  
+  results_list[[p]] <- data.frame(
+    Type = type,
+    Class = class_num,
+    Element = element_name,
+    Mean = round(mean_effect, 3),
+    Prob_Positive = round(prob_positive, 3),
+    CI_Lower = round(as.numeric(ci[1]), 3),
+    CI_Upper = round(as.numeric(ci[2]), 3),
+    row.names = NULL
+  )
+}
+
+results <- do.call(rbind, results_list)
+
+results <- results[order(abs(results$Mean), decreasing = TRUE), ]
+
+results$Interpretation <- ifelse(
+  results$Prob_Positive > 0.95, "Strong Positive",
+  ifelse(results$Prob_Positive < 0.05, "Strong Negative",
+         "Uncertain")
+)
+
+print(results)
+
+# Save for report 
+#write.csv(results, "design_effects_results.csv", row.names = FALSE)
+
+```
+
 
 
 
